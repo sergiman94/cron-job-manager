@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cron Job Manager</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <header class="app-header">
+        <h1>
+            <span class="logo">&#9881;</span>
+            Cron Job Manager
+        </h1>
+        <nav class="header-nav">
+            <a href="#/dashboard" data-nav="dashboard">Dashboard</a>
+            <a href="#/outputs" data-nav="outputs">Outputs</a>
+        </nav>
+        <div class="scheduler-indicator" id="scheduler-status">
+            <span class="status-dot gray"></span>
+            <span>Scheduler</span>
+        </div>
+    </header>
+
+    <main class="container" id="app"></main>
+
+    <!-- Modal -->
+    <div class="modal-overlay" id="modal-overlay">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 id="modal-title">Preview</h3>
+                <button class="modal-close" onclick="closeModal()">&times;</button>
+            </div>
+            <div class="modal-body" id="modal-body"></div>
+        </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
