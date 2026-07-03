@@ -8,7 +8,7 @@ from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy.orm import Session
 
 from backend.config import OUTPUT_DIR, TIMEZONE
-from backend.database import SessionLocal, Job, Step, Execution, StepResult, utcnow
+from backend.database import SessionLocal, Job, Step, Execution, StepResult, JobVersion, VersionStep, utcnow
 from backend.executor import run_script
 
 logger = logging.getLogger("cron-job-manager")
@@ -16,23 +16,62 @@ logger = logging.getLogger("cron-job-manager")
 scheduler = BackgroundScheduler(timezone=TIMEZONE)
 
 
-def execute_job(job_id: int, trigger_type: str = "cron"):
-    """Execute all steps of a job in order."""
+def execute_job(job_id: int, trigger_type: str = "cron", version_id: int = None):
+    """Execute all steps of a job in order.
+
+    If version_id is provided, use that version's snapshotted steps.
+    Otherwise use the job's current_version_id steps, falling back to live steps.
+    """
     db = SessionLocal()
+    execution = None
     try:
         job = db.query(Job).filter(Job.id == job_id).first()
         if not job:
             logger.error(f"Job {job_id} not found")
             return
 
-        steps = db.query(Step).filter(Step.job_id == job_id).order_by(Step.order).all()
-        if not steps:
-            logger.warning(f"Job {job_id} has no steps")
-            return
+        # Determine which version and steps to use
+        effective_version_id = version_id or job.current_version_id
+        use_version_steps = False
+        steps_data = []  # list of dicts with name, script, mode, timeout, step_id
+
+        if effective_version_id:
+            version = db.query(JobVersion).filter(JobVersion.id == effective_version_id).first()
+            if version:
+                v_steps = db.query(VersionStep).filter(
+                    VersionStep.version_id == version.id
+                ).order_by(VersionStep.order).all()
+                if v_steps:
+                    use_version_steps = True
+                    for vs in v_steps:
+                        steps_data.append({
+                            "name": vs.name,
+                            "script": vs.script,
+                            "mode": vs.mode,
+                            "timeout": vs.timeout,
+                            "step_id": None,  # version steps don't map to live step IDs
+                        })
+
+        if not use_version_steps:
+            # Fallback: use live steps
+            effective_version_id = None
+            live_steps = db.query(Step).filter(Step.job_id == job_id).order_by(Step.order).all()
+            if not live_steps:
+                logger.warning(f"Job {job_id} has no steps")
+                return
+            for s in live_steps:
+                steps_data.append({
+                    "name": s.name,
+                    "script": s.script,
+                    "mode": s.mode,
+                    "timeout": s.timeout,
+                    "step_id": s.id,
+                })
 
         # Create execution record
         execution = Execution(
             job_id=job_id,
+            version_id=effective_version_id,
             started_at=utcnow(),
             status="running",
             trigger=trigger_type,
@@ -44,10 +83,11 @@ def execute_job(job_id: int, trigger_type: str = "cron"):
         overall_status = "completed"
         previous_return_value = None
 
-        for step in steps:
+        for sd in steps_data:
             step_result = StepResult(
                 execution_id=execution.id,
-                step_id=step.id,
+                step_id=sd["step_id"],
+                step_name=sd["name"],
                 status="running",
                 started_at=utcnow(),
                 input_data="",
@@ -55,7 +95,7 @@ def execute_job(job_id: int, trigger_type: str = "cron"):
 
             # Determine input data for chained steps
             input_data = None
-            if step.mode == "chained" and previous_return_value is not None:
+            if sd["mode"] == "chained" and previous_return_value is not None:
                 input_data = previous_return_value
                 step_result.input_data = previous_return_value
 
@@ -64,9 +104,9 @@ def execute_job(job_id: int, trigger_type: str = "cron"):
 
             # Execute the script
             result = run_script(
-                script=step.script,
+                script=sd["script"],
                 input_data=input_data,
-                timeout=step.timeout or 300,
+                timeout=sd["timeout"] or 300,
             )
 
             step_result.finished_at = utcnow()
@@ -129,9 +169,12 @@ def _store_outputs(db: Session, execution: Execution):
     }
 
     for r in results:
-        step = db.query(Step).filter(Step.id == r.step_id).first()
+        step_name = r.step_name
+        if not step_name and r.step_id:
+            step = db.query(Step).filter(Step.id == r.step_id).first()
+            step_name = step.name if step else "Unknown"
         output_data["steps"].append({
-            "step_name": step.name if step else "Unknown",
+            "step_name": step_name or "Unknown",
             "status": r.status,
             "stdout": r.stdout,
             "stderr": r.stderr,

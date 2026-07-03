@@ -7,24 +7,48 @@
     <link rel="stylesheet" href="/static/style.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <!-- CodeMirror 5 -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.18/lib/codemirror.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.18/lib/codemirror.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.18/mode/python/python.min.js"></script>
 </head>
 <body>
-    <header class="app-header">
-        <h1>
-            <span class="logo">&#9881;</span>
-            Cron Job Manager
-        </h1>
-        <nav class="header-nav">
-            <a href="#/dashboard" data-nav="dashboard">Dashboard</a>
-            <a href="#/outputs" data-nav="outputs">Outputs</a>
-        </nav>
-        <div class="scheduler-indicator" id="scheduler-status">
-            <span class="status-dot gray"></span>
-            <span>Scheduler</span>
-        </div>
-    </header>
+    <div class="app-layout">
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="sidebar-brand">
+                <span class="logo">&#9881;</span>
+                <span>Cron Manager</span>
+            </div>
+            <nav class="sidebar-nav" id="sidebar-nav">
+                <a href="#/dashboard" data-nav="dashboard" class="sidebar-link active">
+                    <span class="sidebar-icon">&#9632;</span>
+                    Dashboard
+                </a>
+                <a href="#/jobs" data-nav="jobs" class="sidebar-link">
+                    <span class="sidebar-icon">&#128197;</span>
+                    Jobs
+                </a>
+                <a href="#/history" data-nav="history" class="sidebar-link">
+                    <span class="sidebar-icon">&#128203;</span>
+                    History
+                </a>
+                <a href="#/outputs" data-nav="outputs" class="sidebar-link">
+                    <span class="sidebar-icon">&#128230;</span>
+                    Outputs
+                </a>
+            </nav>
+            <div class="sidebar-footer">
+                <div class="scheduler-indicator" id="scheduler-status">
+                    <span class="status-dot gray"></span>
+                    <span>Scheduler</span>
+                </div>
+            </div>
+        </aside>
 
-    <main class="container" id="app"></main>
+        <!-- Main Content -->
+        <main class="main-content" id="app"></main>
+    </div>
 
     <!-- Modal -->
     <div class="modal-overlay" id="modal-overlay">

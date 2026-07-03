@@ -42,6 +42,14 @@ const API = {
         list: (jobId) => api(`/jobs/${jobId}/executions`),
         get: (id) => api(`/executions/${id}`),
         results: (id) => api(`/executions/${id}/results`),
+        active: () => api('/executions/active'),
+        recent: (limit = 30) => api(`/executions/recent?limit=${limit}`),
+    },
+    versions: {
+        list: (jobId) => api(`/jobs/${jobId}/versions`),
+        get: (id) => api(`/versions/${id}`),
+        run: (id) => api(`/versions/${id}/run`, { method: 'POST' }),
+        restore: (id) => api(`/versions/${id}/restore`, { method: 'POST' }),
     },
     outputs: {
         list: () => api('/outputs'),
@@ -177,6 +185,18 @@ function formatDateTime(iso) {
     return d.toLocaleString();
 }
 
+function formatDate(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function formatTime(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 function formatDuration(start, end) {
     if (!start || !end) return '-';
     const ms = new Date(end) - new Date(start);
@@ -238,9 +258,12 @@ function navigate(path) {
 async function router() {
     const path = getRoute();
     updateNav(path);
+    destroyCMInstances();
 
     if (path === '/' || path === '/dashboard') {
         await renderDashboard();
+    } else if (path === '/jobs') {
+        await renderJobsList();
     } else if (path === '/jobs/new') {
         await renderJobEditor(null);
     } else if (path.match(/^\/jobs\/(\d+)$/)) {
@@ -252,6 +275,8 @@ async function router() {
     } else if (path.match(/^\/executions\/(\d+)$/)) {
         const id = path.match(/^\/executions\/(\d+)$/)[1];
         await renderExecutionDetail(id);
+    } else if (path === '/history') {
+        await renderGlobalHistory();
     } else if (path === '/outputs') {
         await renderOutputs();
     } else {
@@ -260,14 +285,14 @@ async function router() {
 }
 
 function updateNav(path) {
-    $$('.header-nav a').forEach(a => {
+    $$('.sidebar-link').forEach(a => {
         const nav = a.dataset.nav;
-        if ((nav === 'dashboard' && (path === '/' || path === '/dashboard')) ||
-            (nav === 'outputs' && path === '/outputs')) {
-            a.classList.add('active');
-        } else {
-            a.classList.remove('active');
-        }
+        const isActive =
+            (nav === 'dashboard' && (path === '/' || path === '/dashboard')) ||
+            (nav === 'jobs' && (path === '/jobs' || path === '/jobs/new' || /^\/jobs\/\d+/.test(path))) ||
+            (nav === 'history' && (path === '/history' || /^\/executions\//.test(path))) ||
+            (nav === 'outputs' && path === '/outputs');
+        a.classList.toggle('active', isActive);
     });
 }
 
@@ -292,7 +317,353 @@ async function updateSchedulerStatus() {
 
 // === Dashboard View ===
 
+let dashboardPollInterval = null;
+let dashboardTab = 'history'; // 'running' or 'history'
+
+function switchDashboardTab(tab) {
+    dashboardTab = tab;
+    document.querySelectorAll('.dash-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === tab);
+    });
+    document.querySelectorAll('.dash-tab-panel').forEach(panel => {
+        panel.classList.toggle('active', panel.id === `dash-panel-${tab}`);
+    });
+}
+
 async function renderDashboard() {
+    app().innerHTML = '<div class="loading-container"><span class="spinner"></span> Loading dashboard...</div>';
+
+    try {
+        const [jobs, active, recent] = await Promise.all([
+            API.jobs.list(),
+            API.executions.active(),
+            API.executions.recent(20),
+        ]);
+
+        // -- Summary stats --
+        const totalJobs = jobs.length;
+        const enabledJobs = jobs.filter(j => j.enabled).length;
+        const totalRuns = recent.length;
+        const failedRuns = recent.filter(e => e.status === 'failed').length;
+
+        const statsHtml = `
+            <div class="dashboard-stats">
+                <div class="stat-card" onclick="navigate('/jobs')">
+                    <div class="stat-value">${totalJobs}</div>
+                    <div class="stat-label">Total Jobs</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value">${enabledJobs}</div>
+                    <div class="stat-label">Active Jobs</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value">${active.length}</div>
+                    <div class="stat-label">Running Now</div>
+                </div>
+                <div class="stat-card" onclick="navigate('/history')">
+                    <div class="stat-value">${totalRuns}</div>
+                    <div class="stat-label">Recent Runs</div>
+                </div>
+                <div class="stat-card" onclick="navigate('/history')">
+                    <div class="stat-value" style="color:${failedRuns > 0 ? 'var(--danger)' : 'var(--success)'}">${failedRuns}</div>
+                    <div class="stat-label">Failed</div>
+                </div>
+            </div>`;
+
+        // -- Currently Running content --
+        let runningContent = '';
+        if (active.length > 0) {
+            const activeCards = active.map(e => {
+                const progress = e.total_steps > 0
+                    ? Math.round((e.completed_steps / e.total_steps) * 100)
+                    : 0;
+                const elapsed = formatDuration(e.started_at, new Date().toISOString());
+                return `
+                    <div class="card active-exec-card" onclick="navigate('/executions/${e.id}')">
+                        <div class="active-exec-header">
+                            <span class="active-exec-dot"></span>
+                            <span class="active-exec-name">${escapeHtml(e.job_name)}</span>
+                            <span class="badge badge-${e.trigger}">${e.trigger}</span>
+                        </div>
+                        <div class="active-exec-progress">
+                            <div class="progress-bar-track">
+                                <div class="progress-bar-fill" style="width:${progress}%"></div>
+                            </div>
+                            <span class="progress-label">${e.completed_steps}/${e.total_steps} steps</span>
+                        </div>
+                        <div class="active-exec-meta">
+                            ${e.current_step ? `<span>Running: <strong>${escapeHtml(e.current_step)}</strong></span>` : '<span>Starting...</span>'}
+                            <span>${elapsed} elapsed</span>
+                        </div>
+                    </div>`;
+            }).join('');
+            runningContent = `<div class="active-grid">${activeCards}</div>`;
+        } else {
+            runningContent = `
+                <div class="empty-state" style="padding:40px">
+                    <div class="icon">&#9889;</div>
+                    <h3>No jobs running</h3>
+                    <p>When a job is executing, it will appear here with live progress.</p>
+                </div>`;
+        }
+
+        // -- History content --
+        let historyContent = '';
+        if (recent.length > 0) {
+            const rows = recent.map(e => `
+                <tr class="clickable" onclick="navigate('/executions/${e.id}')">
+                    <td>
+                        <span class="status-dot ${statusDotClass(e.status)}"></span>
+                        ${escapeHtml(e.job_name)}
+                    </td>
+                    <td><span class="badge badge-${e.trigger}">${e.trigger}</span></td>
+                    <td>${e.version_number ? `<span class="badge badge-version">v${e.version_number}</span>` : '<span style="color:var(--text-muted)">-</span>'}</td>
+                    <td>${formatDate(e.started_at)}</td>
+                    <td>${formatTime(e.started_at)}</td>
+                    <td>${formatTime(e.finished_at)}</td>
+                    <td>${formatDuration(e.started_at, e.finished_at)}</td>
+                    <td><span class="badge badge-${e.status}">${e.status}</span></td>
+                    <td onclick="event.stopPropagation()">
+                        <div class="row-actions">
+                            <button class="play-btn" onclick="rerunJob(${e.job_id})" title="Run again">&#9654;</button>
+                            <div class="dropdown">
+                                <button class="more-btn" onclick="toggleDropdown(this)" title="More actions">&#8943;</button>
+                                <div class="dropdown-menu">
+                                    <button onclick="navigate('/jobs/${e.job_id}'); closeAllDropdowns()">Edit Job</button>
+                                    <button onclick="openScheduleModal(${e.job_id}, '${escapeHtml(e.job_name)}'); closeAllDropdowns()">Change Schedule</button>
+                                    <button class="dropdown-danger" onclick="deleteJobFromDashboard(${e.job_id}, '${escapeHtml(e.job_name)}'); closeAllDropdowns()">Delete Job</button>
+                                </div>
+                            </div>
+                        </div>
+                    </td>
+                </tr>
+            `).join('');
+            historyContent = `
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Job</th>
+                            <th>Trigger</th>
+                            <th>Version</th>
+                            <th>Date</th>
+                            <th>Started</th>
+                            <th>Ended</th>
+                            <th>Duration</th>
+                            <th>Status</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>${rows}</tbody>
+                </table>`;
+        } else {
+            historyContent = `
+                <div class="empty-state" style="padding:40px">
+                    <div class="icon">&#128203;</div>
+                    <h3>No history yet</h3>
+                    <p>Run a job to see execution results here.</p>
+                </div>`;
+        }
+
+        const runningTabActive = dashboardTab === 'running' ? 'active' : '';
+        const historyTabActive = dashboardTab === 'history' ? 'active' : '';
+
+        app().innerHTML = `
+            <div class="page-header">
+                <div><h2>Dashboard</h2></div>
+                <div class="actions">
+                    <button class="btn btn-primary" onclick="navigate('/jobs/new')">+ Create Job</button>
+                </div>
+            </div>
+            ${statsHtml}
+            <div class="card dash-tabs-card">
+                <div class="dash-tabs-bar">
+                    <button class="dash-tab ${runningTabActive}" data-tab="running" onclick="switchDashboardTab('running')">
+                        <span class="pulse-dot-sm ${active.length > 0 ? '' : 'inactive'}"></span>
+                        Running
+                        ${active.length > 0 ? `<span class="tab-count">${active.length}</span>` : ''}
+                    </button>
+                    <button class="dash-tab ${historyTabActive}" data-tab="history" onclick="switchDashboardTab('history')">
+                        History
+                        ${recent.length > 0 ? `<span class="tab-count">${recent.length}</span>` : ''}
+                    </button>
+                </div>
+                <div class="dash-tab-panel ${runningTabActive}" id="dash-panel-running">
+                    ${runningContent}
+                </div>
+                <div class="dash-tab-panel ${historyTabActive}" id="dash-panel-history">
+                    ${historyContent}
+                </div>
+            </div>`;
+
+        // Auto-refresh if there are active executions
+        clearInterval(dashboardPollInterval);
+        if (active.length > 0) {
+            dashboardPollInterval = setInterval(() => {
+                if (getRoute() === '/' || getRoute() === '/dashboard') {
+                    renderDashboard();
+                } else {
+                    clearInterval(dashboardPollInterval);
+                }
+            }, 3000);
+        }
+    } catch (e) {
+        app().innerHTML = `<div class="empty-state"><h3>Error loading dashboard</h3><p>${escapeHtml(e.message)}</p></div>`;
+    }
+}
+
+// === Dropdown & Schedule Modal ===
+
+function toggleDropdown(btn) {
+    const menu = btn.nextElementSibling;
+    const wasOpen = menu.classList.contains('open');
+    closeAllDropdowns();
+    if (!wasOpen) menu.classList.add('open');
+}
+
+function closeAllDropdowns() {
+    document.querySelectorAll('.dropdown-menu.open').forEach(m => m.classList.remove('open'));
+}
+
+document.addEventListener('click', (e) => {
+    if (!e.target.closest('.dropdown')) closeAllDropdowns();
+});
+
+async function openScheduleModal(jobId, jobName) {
+    let job;
+    try {
+        job = await API.jobs.get(jobId);
+    } catch (e) {
+        alert('Failed to load job: ' + e.message);
+        return;
+    }
+
+    const cronVal = job.cron_expression || '';
+    const isEnabled = job.enabled;
+    const human = cronToHuman(cronVal);
+
+    openModal(`Schedule: ${jobName}`, `
+        <div class="schedule-modal">
+            <div class="form-group">
+                <label class="toggle-row">
+                    <span>Enable Schedule</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="sched-enabled" ${isEnabled ? 'checked' : ''}
+                               onchange="onSchedToggle()">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </label>
+            </div>
+            <div id="sched-fields" style="${isEnabled ? '' : 'opacity:0.4;pointer-events:none'}">
+                <div class="form-group">
+                    <label>Cron Expression</label>
+                    <input class="form-input" id="sched-cron" value="${escapeHtml(cronVal)}"
+                           placeholder="* * * * *" oninput="onSchedCronInput()">
+                    <div class="form-hint" id="sched-preview">${escapeHtml(human)}</div>
+                    <div class="form-error" id="sched-error" style="display:none"></div>
+                </div>
+                <div class="cron-presets">
+                    <button class="preset-btn" onclick="setSchedCron('* * * * *')">Every min</button>
+                    <button class="preset-btn" onclick="setSchedCron('*/5 * * * *')">Every 5 min</button>
+                    <button class="preset-btn" onclick="setSchedCron('0 * * * *')">Hourly</button>
+                    <button class="preset-btn" onclick="setSchedCron('0 0 * * *')">Daily</button>
+                    <button class="preset-btn" onclick="setSchedCron('0 0 * * 1')">Weekly</button>
+                    <button class="preset-btn" onclick="setSchedCron('0 0 1 * *')">Monthly</button>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn" onclick="closeModal()">Cancel</button>
+                <button class="btn btn-primary" onclick="saveSchedule(${jobId})">Save Schedule</button>
+            </div>
+        </div>
+    `);
+}
+
+function onSchedToggle() {
+    const enabled = document.getElementById('sched-enabled').checked;
+    const fields = document.getElementById('sched-fields');
+    fields.style.opacity = enabled ? '1' : '0.4';
+    fields.style.pointerEvents = enabled ? 'auto' : 'none';
+}
+
+function onSchedCronInput() {
+    const val = document.getElementById('sched-cron').value;
+    const preview = document.getElementById('sched-preview');
+    const errorEl = document.getElementById('sched-error');
+    const error = validateCron(val);
+    preview.textContent = cronToHuman(val);
+    if (error) {
+        errorEl.textContent = error;
+        errorEl.style.display = 'block';
+    } else {
+        errorEl.style.display = 'none';
+    }
+}
+
+function setSchedCron(val) {
+    document.getElementById('sched-cron').value = val;
+    onSchedCronInput();
+}
+
+async function saveSchedule(jobId) {
+    const enabled = document.getElementById('sched-enabled').checked;
+    const cron = document.getElementById('sched-cron').value;
+
+    if (enabled) {
+        const error = validateCron(cron);
+        if (error) {
+            alert('Invalid cron expression: ' + error);
+            return;
+        }
+    }
+
+    try {
+        await API.jobs.update(jobId, {
+            enabled,
+            cron_expression: cron,
+        });
+        closeModal();
+        updateSchedulerStatus();
+        renderDashboard();
+    } catch (e) {
+        alert('Failed to save: ' + e.message);
+    }
+}
+
+async function deleteJobFromDashboard(jobId, jobName) {
+    if (!confirm(`Delete "${jobName}" and all its steps and history?`)) return;
+    try {
+        await API.jobs.delete(jobId);
+        updateSchedulerStatus();
+        renderDashboard();
+    } catch (e) {
+        alert('Failed to delete job: ' + e.message);
+    }
+}
+
+async function rerunJob(jobId) {
+    try {
+        const result = await API.jobs.run(jobId);
+        dashboardTab = 'running';
+        renderDashboard();
+    } catch (e) {
+        alert('Failed to run job: ' + e.message);
+    }
+}
+
+async function toggleJobEnabled(jobId, enabled) {
+    try {
+        await API.jobs.update(jobId, { enabled });
+        updateSchedulerStatus();
+    } catch (e) {
+        alert('Failed to update job: ' + e.message);
+        renderDashboard();
+    }
+}
+
+
+// === Jobs List View ===
+
+async function renderJobsList() {
     app().innerHTML = '<div class="loading-container"><span class="spinner"></span> Loading jobs...</div>';
 
     try {
@@ -301,7 +672,7 @@ async function renderDashboard() {
         if (jobs.length === 0) {
             app().innerHTML = `
                 <div class="page-header">
-                    <div><h2>Dashboard</h2></div>
+                    <div><h2>Jobs</h2></div>
                     <div class="actions">
                         <button class="btn btn-primary" onclick="navigate('/jobs/new')">+ Create Job</button>
                     </div>
@@ -345,7 +716,7 @@ async function renderDashboard() {
 
         app().innerHTML = `
             <div class="page-header">
-                <div><h2>Dashboard</h2></div>
+                <div><h2>Jobs</h2></div>
                 <div class="actions">
                     <button class="btn btn-primary" onclick="navigate('/jobs/new')">+ Create Job</button>
                 </div>
@@ -356,13 +727,63 @@ async function renderDashboard() {
     }
 }
 
-async function toggleJobEnabled(jobId, enabled) {
+
+// === Global History View ===
+
+async function renderGlobalHistory() {
+    app().innerHTML = '<div class="loading-container"><span class="spinner"></span> Loading history...</div>';
+
     try {
-        await API.jobs.update(jobId, { enabled });
-        updateSchedulerStatus();
+        const recent = await API.executions.recent(50);
+
+        if (recent.length === 0) {
+            app().innerHTML = `
+                <div class="page-header">
+                    <div><h2>Execution History</h2></div>
+                </div>
+                <div class="empty-state">
+                    <div class="icon">&#128203;</div>
+                    <h3>No execution history</h3>
+                    <p>Run a job to see results here.</p>
+                </div>`;
+            return;
+        }
+
+        const rows = recent.map(e => `
+            <tr class="clickable" onclick="navigate('/executions/${e.id}')">
+                <td>
+                    <span class="status-dot ${statusDotClass(e.status)}"></span>
+                    ${escapeHtml(e.job_name)}
+                </td>
+                <td><span class="badge badge-${e.trigger}">${e.trigger}</span></td>
+                <td>${e.version_number ? `<span class="badge badge-version">v${e.version_number}</span>` : '<span style="color:var(--text-muted)">-</span>'}</td>
+                <td>${formatDateTime(e.started_at)}</td>
+                <td>${formatDuration(e.started_at, e.finished_at)}</td>
+                <td><span class="badge badge-${e.status}">${e.status}</span></td>
+            </tr>
+        `).join('');
+
+        app().innerHTML = `
+            <div class="page-header">
+                <div><h2>Execution History</h2></div>
+            </div>
+            <div class="card">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Job</th>
+                            <th>Trigger</th>
+                            <th>Version</th>
+                            <th>Started</th>
+                            <th>Duration</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rows}</tbody>
+                </table>
+            </div>`;
     } catch (e) {
-        alert('Failed to update job: ' + e.message);
-        renderDashboard();
+        app().innerHTML = `<div class="empty-state"><h3>Error</h3><p>${escapeHtml(e.message)}</p></div>`;
     }
 }
 
@@ -376,10 +797,15 @@ async function renderJobEditor(jobId) {
 
     let job = null;
     let steps = [];
+    let versions = [];
 
     if (jobId) {
         try {
-            [job, steps] = await Promise.all([API.jobs.get(jobId), API.steps.list(jobId)]);
+            [job, steps, versions] = await Promise.all([
+                API.jobs.get(jobId),
+                API.steps.list(jobId),
+                API.versions.list(jobId),
+            ]);
         } catch (e) {
             app().innerHTML = `<div class="empty-state"><h3>Job not found</h3></div>`;
             return;
@@ -394,11 +820,97 @@ async function renderJobEditor(jobId) {
     const cronError = validateCron(cronVal);
     const cronHuman = cronToHuman(cronVal);
 
+    const versionBadge = (!isNew && job.current_version_number)
+        ? `<span class="badge badge-version">v${job.current_version_number}</span>`
+        : '';
+
+    // Build versions section
+    let versionsHtml = '';
+    if (!isNew && versions.length > 0) {
+        const versionRows = versions.map(v => `
+            <tr>
+                <td>
+                    <span class="badge badge-version">v${v.version_number}</span>
+                    ${v.is_current ? '<span class="badge badge-completed" style="margin-left:4px;font-size:9px">CURRENT</span>' : ''}
+                </td>
+                <td style="color:var(--text-secondary)">${escapeHtml(v.description || '-')}</td>
+                <td>${formatDateTime(v.created_at)}</td>
+                <td>${v.step_count} step${v.step_count !== 1 ? 's' : ''}</td>
+                <td onclick="event.stopPropagation()">
+                    <div class="row-actions">
+                        <button class="btn btn-sm" onclick="viewVersion(${v.id})" title="View steps">View</button>
+                        <button class="btn btn-sm btn-success" onclick="runVersion(${v.id}, ${v.version_number})" title="Run this version">Run</button>
+                        ${!v.is_current ? `<button class="btn btn-sm" onclick="restoreVersion(${v.id}, ${v.version_number}, ${jobId})" title="Restore this version">Restore</button>` : ''}
+                    </div>
+                </td>
+            </tr>
+        `).join('');
+
+        versionsHtml = `
+        <div class="card mt-4">
+            <div class="card-header">
+                <h2>Versions (${versions.length})</h2>
+            </div>
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Version</th>
+                        <th>Description</th>
+                        <th>Created</th>
+                        <th>Steps</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>${versionRows}</tbody>
+            </table>
+        </div>`;
+    }
+
+    // Build versions sidebar content
+    let versionsSidebar = '';
+    if (!isNew) {
+        let versionItems = '';
+        if (versions.length > 0) {
+            versionItems = versions.map(v => `
+                <div class="version-item ${v.is_current ? 'current' : ''}">
+                    <div class="version-item-header">
+                        <span class="badge badge-version">v${v.version_number}</span>
+                        ${v.is_current ? '<span class="version-current-tag">current</span>' : ''}
+                        <span class="version-date">${formatDateTime(v.created_at)}</span>
+                    </div>
+                    <div class="version-item-desc">${escapeHtml(v.description || 'No description')}</div>
+                    <div class="version-item-meta">
+                        <span>${v.step_count} step${v.step_count !== 1 ? 's' : ''}</span>
+                        <div class="version-item-actions">
+                            <button class="version-action-btn" onclick="viewVersion(${v.id})" title="View">View</button>
+                            <button class="version-action-btn" onclick="runVersion(${v.id}, ${v.version_number})" title="Run">Run</button>
+                            ${!v.is_current ? `<button class="version-action-btn" onclick="restoreVersion(${v.id}, ${v.version_number}, ${jobId})" title="Restore">Restore</button>` : ''}
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        } else {
+            versionItems = '<div class="version-empty">No versions yet. Modify steps to create one.</div>';
+        }
+
+        versionsSidebar = `
+            <div class="card job-versions-card">
+                <div class="card-header">
+                    <h2>Versions</h2>
+                    <span class="section-count">${versions.length}</span>
+                </div>
+                <div class="versions-list">
+                    ${versionItems}
+                </div>
+            </div>`;
+    }
+
+    destroyCMInstances();
     app().innerHTML = `
         <div class="page-header">
             <div>
                 <div class="breadcrumb"><a href="#/dashboard">Dashboard</a> / ${title}</div>
-                <h2>${title}</h2>
+                <h2>${title} ${versionBadge}</h2>
             </div>
             <div class="actions">
                 ${!isNew ? `
@@ -409,58 +921,144 @@ async function renderJobEditor(jobId) {
             </div>
         </div>
 
-        <div class="card mb-3">
-            <div class="card-header"><h2>Job Configuration</h2></div>
-            <form id="job-form" onsubmit="saveJob(event, ${jobId})">
-                <div class="form-group">
-                    <label>Job Name</label>
-                    <input class="form-input" id="job-name" value="${escapeHtml(job?.name || '')}"
-                           placeholder="e.g. Daily Report" required>
-                </div>
-                <div class="form-group">
-                    <label>Description</label>
-                    <textarea class="form-textarea" id="job-description"
-                              placeholder="What does this job do?">${escapeHtml(job?.description || '')}</textarea>
-                </div>
-                <div class="form-group">
-                    <label>Cron Expression</label>
-                    <input class="form-input" id="job-cron" value="${escapeHtml(cronVal)}"
-                           placeholder="* * * * *" required
-                           oninput="updateCronPreview()">
-                    <div class="form-hint" id="cron-preview">${escapeHtml(cronHuman)}</div>
-                    <div class="form-error" id="cron-error" style="display:${cronError ? 'block' : 'none'}">${cronError || ''}</div>
-                </div>
-                <div class="flex gap-4">
-                    <div class="form-group">
-                        <label class="toggle">
-                            <input type="checkbox" id="job-enabled" ${job?.enabled !== false ? 'checked' : ''}>
-                            <span class="toggle-slider"></span>
-                        </label>
-                        <span style="margin-left: 8px; font-size: 13px; color: var(--text-secondary)">Enabled</span>
-                    </div>
-                    <div class="form-group">
-                        <div class="checkbox-group">
-                            <input type="checkbox" id="job-store-outputs" ${job?.store_outputs ? 'checked' : ''}>
-                            <label for="job-store-outputs">Store Outputs</label>
+        <div class="job-editor-layout">
+            <!-- Left: Config + Steps -->
+            <div class="job-editor-main">
+                <div class="card mb-3">
+                    <div class="card-header"><h2>Job Configuration</h2></div>
+                    <form id="job-form" onsubmit="saveJob(event, ${jobId})">
+                        <div class="form-row">
+                            <div class="form-group form-group-flex">
+                                <label>Job Name</label>
+                                <input class="form-input" id="job-name" value="${escapeHtml(job?.name || '')}"
+                                       placeholder="e.g. Daily Report" required>
+                            </div>
                         </div>
+                        <div class="form-group">
+                            <label>Description</label>
+                            <textarea class="form-textarea form-textarea-sm" id="job-description"
+                                      placeholder="What does this job do?">${escapeHtml(job?.description || '')}</textarea>
+                        </div>
+                        <div class="form-group">
+                            <label class="toggle-row">
+                                <span>Enable Scheduling</span>
+                                <label class="toggle">
+                                    <input type="checkbox" id="job-enabled" ${job?.enabled !== false ? 'checked' : ''}
+                                           onchange="toggleScheduleSection()">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </label>
+                        </div>
+                        <div class="schedule-section" id="schedule-section" style="${job?.enabled !== false ? '' : 'display:none'}">
+                            <div class="form-group">
+                                <div class="cron-presets">
+                                    <button type="button" class="preset-btn" onclick="setJobCron('*/5 * * * *')">5 min</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('*/15 * * * *')">15 min</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('0 * * * *')">Hourly</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('0 0 * * *')">Daily</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('0 9 * * *')">9 AM</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('0 0 * * 1')">Weekly</button>
+                                    <button type="button" class="preset-btn" onclick="setJobCron('0 0 1 * *')">Monthly</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <input class="form-input" id="job-cron" value="${escapeHtml(cronVal)}"
+                                       placeholder="* * * * *"
+                                       oninput="updateCronPreview()">
+                                <div class="form-hint" id="cron-preview">${escapeHtml(cronHuman)}</div>
+                                <div class="form-error" id="cron-error" style="display:${cronError ? 'block' : 'none'}">${cronError || ''}</div>
+                            </div>
+                        </div>
+                        <div class="form-footer">
+                            <div class="checkbox-group">
+                                <input type="checkbox" id="job-store-outputs" ${job?.store_outputs ? 'checked' : ''}>
+                                <label for="job-store-outputs">Store Outputs</label>
+                            </div>
+                            <button type="submit" class="btn btn-primary">Save Job</button>
+                        </div>
+                    </form>
+                </div>
+
+                ${!isNew ? `
+                <div class="card">
+                    <div class="card-header">
+                        <h2>Steps (${steps.length})</h2>
+                        <button class="btn btn-sm" onclick="addStep(${jobId})">+ Add Step</button>
+                    </div>
+                    <div id="steps-container">
+                        ${renderStepsList(steps, jobId)}
                     </div>
                 </div>
-                <button type="submit" class="btn btn-primary">Save Job</button>
-            </form>
-        </div>
+                ` : ''}
+            </div>
 
-        ${!isNew ? `
-        <div class="card">
-            <div class="card-header">
-                <h2>Steps (${steps.length})</h2>
-                <button class="btn btn-sm" onclick="addStep(${jobId})">+ Add Step</button>
-            </div>
-            <div id="steps-container">
-                ${renderStepsList(steps, jobId)}
-            </div>
+            <!-- Right: Versions -->
+            ${versionsSidebar ? `<div class="job-editor-side">${versionsSidebar}</div>` : ''}
         </div>
-        ` : ''}
     `;
+
+    // Initialize CodeMirror on any visible editors (steps that start expanded)
+    setTimeout(() => initCodeMirrors(), 0);
+}
+
+
+// === Version Actions ===
+
+async function viewVersion(versionId) {
+    try {
+        const version = await API.versions.get(versionId);
+        const stepsHtml = version.steps.map((s, idx) => `
+            <div class="version-step-item">
+                <div class="version-step-header">
+                    <span class="step-order">${idx + 1}</span>
+                    <strong>${escapeHtml(s.name)}</strong>
+                    <span class="badge badge-${s.mode}">${s.mode}</span>
+                    <span style="color:var(--text-muted);font-size:12px;margin-left:auto">timeout: ${s.timeout}s</span>
+                </div>
+                <div class="output-block stdout" style="margin-top:8px;max-height:200px">${escapeHtml(s.script || '(empty script)')}</div>
+            </div>
+        `).join('');
+
+        openModal(`Version ${version.version_number} - ${escapeHtml(version.job_name)}`, `
+            <div style="margin-bottom:12px;color:var(--text-secondary);font-size:13px">
+                ${escapeHtml(version.description || '')}
+                <br><small style="color:var(--text-muted)">${formatDateTime(version.created_at)}</small>
+            </div>
+            <div class="version-steps-list">${stepsHtml}</div>
+        `);
+    } catch (e) {
+        alert('Failed to load version: ' + e.message);
+    }
+}
+
+async function runVersion(versionId, versionNumber) {
+    if (!confirm(`Run version ${versionNumber}?`)) return;
+    try {
+        const result = await API.versions.run(versionId);
+        alert(result.message);
+    } catch (e) {
+        alert('Failed to run version: ' + e.message);
+    }
+}
+
+async function runVersionFromExec(versionId, versionNumber) {
+    try {
+        const result = await API.versions.run(versionId);
+        alert(result.message);
+        navigate('/dashboard');
+    } catch (e) {
+        alert('Failed to run version: ' + e.message);
+    }
+}
+
+async function restoreVersion(versionId, versionNumber, jobId) {
+    if (!confirm(`Restore version ${versionNumber}? This will replace the current steps with the steps from that version.`)) return;
+    try {
+        await API.versions.restore(versionId);
+        renderJobEditor(jobId);
+    } catch (e) {
+        alert('Failed to restore version: ' + e.message);
+    }
 }
 
 function renderStepsList(steps, jobId) {
@@ -517,15 +1115,7 @@ function renderStepsList(steps, jobId) {
                         <label>Script (Python)</label>
                         <div class="code-editor-wrapper">
                             <div class="code-editor-container" id="editor-container-${step.id}">
-                                <div class="line-numbers" id="line-numbers-${step.id}">
-                                    ${generateLineNumbers(step.script || '')}
-                                </div>
-                                <textarea class="code-editor" id="editor-${step.id}"
-                                          placeholder="# Write your Python code here..."
-                                          spellcheck="false"
-                                          oninput="onEditorInput(${step.id})"
-                                          onscroll="syncEditorScroll(${step.id})"
-                                          onkeydown="handleEditorKeydown(event, ${step.id})">${escapeHtml(step.script || '')}</textarea>
+                                <textarea class="code-editor-cm-init" id="editor-${step.id}" data-step-id="${step.id}">${escapeHtml(step.script || '')}</textarea>
                             </div>
                         </div>
                     </div>
@@ -539,38 +1129,53 @@ function renderStepsList(steps, jobId) {
     }).join('')}</div>`;
 }
 
-function generateLineNumbers(text) {
-    const lines = (text || '').split('\n');
-    return lines.map((_, i) => `<span>${i + 1}</span>`).join('');
+// === CodeMirror Instance Management ===
+const cmInstances = {};
+
+function getEditorValue(stepId) {
+    if (cmInstances[stepId]) {
+        return cmInstances[stepId].getValue();
+    }
+    const ta = $(`#editor-${stepId}`);
+    return ta ? ta.value : '';
 }
 
-function onEditorInput(stepId) {
-    const editor = $(`#editor-${stepId}`);
-    const lineNums = $(`#line-numbers-${stepId}`);
-    if (editor && lineNums) {
-        lineNums.innerHTML = generateLineNumbers(editor.value);
+function initCodeMirrors() {
+    document.querySelectorAll('textarea.code-editor-cm-init').forEach(textarea => {
+        const stepId = textarea.dataset.stepId;
+        if (cmInstances[stepId]) return; // already initialized
+        const cm = CodeMirror.fromTextArea(textarea, {
+            mode: 'python',
+            theme: 'cron-dark',
+            lineNumbers: true,
+            indentUnit: 4,
+            tabSize: 4,
+            indentWithTabs: false,
+            extraKeys: {
+                Tab: (cm) => cm.replaceSelection('    ', 'end'),
+                'Shift-Tab': (cm) => cm.execCommand('indentLess')
+            },
+            lineWrapping: false,
+            viewportMargin: Infinity,
+            placeholder: '# Write your Python code here...'
+        });
+        cm.setSize(null, null); // auto-size, CSS controls min/max
+        cmInstances[stepId] = cm;
+    });
+}
+
+// Clean up CM instances when navigating away
+function destroyCMInstances() {
+    for (const id of Object.keys(cmInstances)) {
+        delete cmInstances[id];
     }
 }
 
-function syncEditorScroll(stepId) {
-    const editor = $(`#editor-${stepId}`);
-    const lineNums = $(`#line-numbers-${stepId}`);
-    if (editor && lineNums) {
-        lineNums.scrollTop = editor.scrollTop;
-    }
-}
-
-function handleEditorKeydown(event, stepId) {
-    if (event.key === 'Tab') {
-        event.preventDefault();
-        const editor = $(`#editor-${stepId}`);
-        const start = editor.selectionStart;
-        const end = editor.selectionEnd;
-        editor.value = editor.value.substring(0, start) + '    ' + editor.value.substring(end);
-        editor.selectionStart = editor.selectionEnd = start + 4;
-        onEditorInput(stepId);
-    }
-}
+// Legacy stubs (no longer needed but kept in case referenced elsewhere)
+function generateLineNumbers() { return ''; }
+function onEditorInput() {}
+function syncEditorScroll() {}
+function handleEditorKeydown() {}
 
 function toggleStepBody(stepId) {
     const body = $(`#step-body-${stepId}`);
@@ -578,6 +1183,33 @@ function toggleStepBody(stepId) {
     if (body) {
         body.classList.toggle('open');
         chevron?.classList.toggle('open');
+        // Initialize CodeMirror if opening for the first time, then refresh
+        if (body.classList.contains('open')) {
+            setTimeout(() => {
+                initCodeMirrors();
+                if (cmInstances[stepId]) {
+                    cmInstances[stepId].refresh();
+                }
+            }, 50);
+        }
+    }
+}
+
+function toggleScheduleSection() {
+    const enabled = $('#job-enabled').checked;
+    const section = $('#schedule-section');
+    if (enabled) {
+        section.style.display = '';
+    } else {
+        section.style.display = 'none';
+    }
+}
+
+function setJobCron(val) {
+    const input = $('#job-cron');
+    if (input) {
+        input.value = val;
+        updateCronPreview();
     }
 }
 
@@ -603,19 +1235,25 @@ function updateCronPreview() {
 async function saveJob(event, jobId) {
     event.preventDefault();
 
+    const enabled = $('#job-enabled').checked;
+    const cronInput = $('#job-cron');
+    const cronValue = cronInput ? cronInput.value : '0 * * * *';
+
+    if (enabled) {
+        const cronError = validateCron(cronValue);
+        if (cronError) {
+            alert('Invalid cron expression: ' + cronError);
+            return;
+        }
+    }
+
     const data = {
         name: $('#job-name').value,
         description: $('#job-description').value,
-        cron_expression: $('#job-cron').value,
-        enabled: $('#job-enabled').checked,
+        cron_expression: enabled ? cronValue : '0 * * * *',
+        enabled: enabled,
         store_outputs: $('#job-store-outputs').checked,
     };
-
-    const cronError = validateCron(data.cron_expression);
-    if (cronError) {
-        alert('Invalid cron expression: ' + cronError);
-        return;
-    }
 
     try {
         if (jobId) {
@@ -652,16 +1290,39 @@ async function runJobNow(jobId) {
     }
 }
 
-async function addStep(jobId) {
-    const name = prompt('Step name:');
-    if (!name) return;
+function addStep(jobId) {
+    openModal('New Step', `
+        <div class="add-step-modal">
+            <div class="form-group">
+                <label>Step Name</label>
+                <input class="form-input" id="new-step-name" placeholder="e.g. Scrape Data, Parse Results..." autofocus
+                       onkeydown="if(event.key==='Enter'){event.preventDefault();submitNewStep(${jobId})}">
+            </div>
+            <div class="modal-actions">
+                <button class="btn" onclick="closeModal()">Cancel</button>
+                <button class="btn btn-primary" onclick="submitNewStep(${jobId})">Add Step</button>
+            </div>
+        </div>
+    `);
+    setTimeout(() => $('#new-step-name')?.focus(), 100);
+}
+
+async function submitNewStep(jobId) {
+    const input = $('#new-step-name');
+    const name = input?.value.trim();
+    if (!name) {
+        input.style.borderColor = 'var(--danger)';
+        return;
+    }
 
     const nextOrder = currentSteps.length;
     try {
         await API.steps.create(jobId, { name, order: nextOrder, script: '', mode: 'independent' });
+        closeModal();
         renderJobEditor(jobId);
     } catch (e) {
-        alert('Failed to add step: ' + e.message);
+        closeModal();
+        openModal('Error', `<p style="color:var(--danger)">${escapeHtml(e.message)}</p>`);
     }
 }
 
@@ -678,7 +1339,7 @@ async function updateStep(jobId, stepId) {
 }
 
 async function saveStepScript(jobId, stepId) {
-    const script = $(`#editor-${stepId}`)?.value || '';
+    const script = getEditorValue(stepId);
     try {
         await API.steps.update(jobId, stepId, { script });
         alert('Script saved!');
@@ -717,7 +1378,7 @@ async function moveStep(jobId, stepId, direction) {
 }
 
 async function testRunStep(stepId) {
-    const script = $(`#editor-${stepId}`)?.value || '';
+    const script = getEditorValue(stepId);
     const resultDiv = $(`#test-result-${stepId}`);
     if (!resultDiv) return;
 
@@ -770,6 +1431,7 @@ async function renderExecutionHistory(jobId) {
             <tr class="clickable" onclick="navigate('/executions/${e.id}')">
                 <td>${formatDateTime(e.started_at)}</td>
                 <td><span class="badge badge-${e.trigger}">${e.trigger}</span></td>
+                <td>${e.version_number ? `<span class="badge badge-version">v${e.version_number}</span>` : '<span style="color:var(--text-muted)">-</span>'}</td>
                 <td>${formatDuration(e.started_at, e.finished_at)}</td>
                 <td><span class="badge badge-${e.status}">${e.status}</span></td>
             </tr>
@@ -791,6 +1453,7 @@ async function renderExecutionHistory(jobId) {
                         <tr>
                             <th>Started</th>
                             <th>Trigger</th>
+                            <th>Version</th>
                             <th>Duration</th>
                             <th>Status</th>
                         </tr>
@@ -849,6 +1512,21 @@ async function renderExecutionDetail(executionId) {
             </div>
         `).join('');
 
+        const versionLabel = execution.version_number
+            ? `<span class="badge badge-version">v${execution.version_number}</span>`
+            : '';
+
+        // Build run buttons based on version info
+        let runButtons = '';
+        if (execution.version_id) {
+            runButtons = `
+                <button class="btn btn-success" onclick="runVersionFromExec(${execution.version_id}, ${execution.version_number})">Run This Version</button>
+                <button class="btn" onclick="rerunJob(${execution.job_id})">Run Latest</button>
+            `;
+        } else {
+            runButtons = `<button class="btn btn-success" onclick="rerunJob(${execution.job_id})">Run Again</button>`;
+        }
+
         app().innerHTML = `
             <div class="page-header">
                 <div>
@@ -858,7 +1536,11 @@ async function renderExecutionDetail(executionId) {
                         <a href="#/jobs/${execution.job_id}/history">History</a> /
                         Execution #${execution.id}
                     </div>
-                    <h2>Execution #${execution.id}</h2>
+                    <h2>Execution #${execution.id} ${versionLabel}</h2>
+                </div>
+                <div class="actions">
+                    <button class="btn" onclick="navigate('/jobs/${execution.job_id}')">Edit Job</button>
+                    ${runButtons}
                 </div>
             </div>
 
@@ -872,6 +1554,12 @@ async function renderExecutionDetail(executionId) {
                         <span style="color: var(--text-muted); font-size: 12px">Trigger</span><br>
                         <span class="badge badge-${execution.trigger}">${execution.trigger}</span>
                     </div>
+                    ${execution.version_number ? `
+                    <div>
+                        <span style="color: var(--text-muted); font-size: 12px">Version</span><br>
+                        <span class="badge badge-version">v${execution.version_number}</span>
+                    </div>
+                    ` : ''}
                     <div>
                         <span style="color: var(--text-muted); font-size: 12px">Started</span><br>
                         ${formatDateTime(execution.started_at)}
